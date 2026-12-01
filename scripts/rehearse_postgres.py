@@ -7,9 +7,10 @@ import os
 import sys
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backend import config, postgres
+from backend import config, postgres, postgres_migrations
 from backend.postgres_migrations import MIGRATIONS, migrate
 from psycopg import sql
 from psycopg_pool import PoolTimeout
@@ -29,6 +30,117 @@ def load_credentials(path):
             os.environ[name] = values[name]
 
 
+def verify_backend_only(conn, schema):
+    tables = conn.execute("""
+        SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
+               row_security_active(c.oid) AS rls_applies_to_backend,
+               EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = c.oid) AS has_policy,
+               EXISTS (
+                   SELECT 1 FROM pg_roles r
+                   WHERE r.rolname IN ('anon', 'authenticated', 'service_role')
+                     AND (has_table_privilege(r.oid, c.oid,
+                             CASE WHEN current_setting('server_version_num')::integer >= 170000
+                                  THEN 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
+                                  ELSE 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER' END)
+                          OR has_any_column_privilege(r.oid, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'))
+               ) AS api_access
+        FROM pg_class c
+        WHERE c.relnamespace = %s::regnamespace AND c.relkind = 'r'
+    """, (schema,)).fetchall()
+    if len(tables) != 35:
+        raise ValueError("Expected 35 TraceDesk tables in the isolated schema.")
+    for table in tables:
+        if (not table["relrowsecurity"] or table["relforcerowsecurity"] or table["rls_applies_to_backend"]
+                or table["has_policy"] or table["api_access"]):
+            raise ValueError(f"Backend-only table access check failed for {table['relname']}.")
+    routines = conn.execute("""
+        SELECT p.proname, p.prosecdef, p.proconfig,
+               EXISTS (
+                   SELECT 1 FROM pg_roles r
+                   WHERE r.rolname IN ('anon', 'authenticated', 'service_role')
+                     AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
+               ) AS api_access
+        FROM pg_proc p
+        WHERE p.pronamespace = %s::regnamespace
+    """, (schema,)).fetchall()
+    path = f"search_path=pg_catalog, {schema}, pg_temp"
+    if len(routines) != 6:
+        raise ValueError("Expected six TraceDesk functions in the isolated schema.")
+    for routine in routines:
+        if routine["prosecdef"] or path not in (routine["proconfig"] or []) or routine["api_access"]:
+            raise ValueError(f"Backend-only function access check failed for {routine['proname']}.")
+    roles = conn.execute("""
+        SELECT count(*) AS api_roles,
+               count(*) FILTER (WHERE has_schema_privilege(oid, %s::text, 'CREATE')) AS schema_creators
+        FROM pg_roles WHERE rolname IN ('anon', 'authenticated', 'service_role')
+    """, (schema,)).fetchone()
+    if roles["api_roles"] != 3 or roles["schema_creators"]:
+        raise ValueError("The Supabase API roles must exist and lack CREATE in the application schema.")
+
+
+def seed_evidence_owner(conn):
+    conn.execute("""
+        INSERT INTO users(id,name,email,password_hash,created_at)
+        VALUES('rehearsal','Rehearsal','fixture@example.invalid','fixture','2026-01-01')
+    """)
+    conn.execute("""
+        INSERT INTO collections(id,user_id,title,symptom,source_type,created_at,fingerprint,summary)
+        VALUES('rehearsal','rehearsal','Rehearsal','','rehearsal','2026-01-01','fixture','{}')
+    """)
+
+
+def evidence_probe(conn, identifier):
+    conn.execute("""
+        INSERT INTO evidence(id,user_id,collection_id,kind,service,timestamp,payload)
+        VALUES(%s,'rehearsal','rehearsal','log','fixture','2026-01-01T00:00:00Z',
+               '{"trace_id":"fixture","level":"warn","message":"rehearsal","source_line":4}')
+    """, (identifier,))
+    probe = evidence_snapshot(conn, identifier)
+    if (probe is None or not probe["observed_at"] or probe["trace_id"] != "fixture"
+            or probe["level"] != "warning" or probe["source_line"] != 4
+            or probe["tag_versions"] != ["signatures-v1", "signatures-v2"]):
+        raise ValueError("Evidence insertion did not populate the expected timestamp, index and tags.")
+    return probe
+
+
+def evidence_snapshot(conn, identifier):
+    return conn.execute("""
+        SELECT e.payload, e.user_id, e.collection_id, a.sequence, i.observed_at, i.trace_id, i.level, i.source_line,
+               ARRAY(SELECT DISTINCT t.version FROM evidence_error_tags t WHERE t.evidence_id = e.id ORDER BY t.version)
+                   AS tag_versions
+        FROM evidence e JOIN evidence_arrivals a ON a.evidence_id = e.id
+        JOIN evidence_index i ON i.evidence_id = e.id
+        WHERE e.id = %s
+    """, (identifier,)).fetchone()
+
+
+def rehearse_upgrade(target, schema):
+    with postgres.connection(target, schema) as conn:
+        versions_before_hardening = tuple(entry for entry in MIGRATIONS if entry[0] <= 7)
+        with patch.object(postgres_migrations, "MIGRATIONS", versions_before_hardening):
+            migrate(conn)
+        seed_evidence_owner(conn)
+        before = evidence_probe(conn, "existing")
+        history = conn.execute("SELECT * FROM platform_migrations ORDER BY version").fetchall()
+
+    with postgres.connection(target, schema) as conn:
+        # Mirror existing grants on public tables without exposing fixtures in the test project.
+        conn.execute("GRANT SELECT ON users TO anon")
+        conn.execute("GRANT SELECT (email) ON users TO authenticated")
+        conn.execute("GRANT EXECUTE ON FUNCTION index_failure_tags(text,jsonb) TO service_role")
+        conn.execute(sql.SQL("GRANT CREATE ON SCHEMA {} TO PUBLIC, anon").format(sql.Identifier(schema)))
+
+        migrate(conn)
+        verify_backend_only(conn, schema)
+        upgraded = conn.execute("SELECT * FROM platform_migrations ORDER BY version").fetchall()
+        if upgraded[:len(history)] != history or [row["version"] for row in upgraded[len(history):]] != [8]:
+            raise ValueError("The upgrade did not append migration 8 to the existing history.")
+        if evidence_snapshot(conn, "existing") != before:
+            raise ValueError("The upgrade changed retained evidence, indexes or arrival order.")
+        if evidence_probe(conn, "after-upgrade")["sequence"] != before["sequence"] + 1:
+            raise ValueError("Evidence arrival ordering changed after the upgrade.")
+
+
 def rehearsal():
     working = os.environ.get("DESK_DATABASE_URL", "")
     if not working or postgres.target_identity(working)[0] != "supabase":
@@ -37,11 +149,13 @@ def rehearsal():
     if postgres.target_identity(target)[0] != "supabase":
         raise ValueError("Configure a separate Supabase test Session pooler URL.")
     schema = "test_supabase_" + os.urandom(12).hex()
+    upgrade_schema = schema + "_upgrade"
     created = False
     result = {"production_contacted": False, "schema": schema, "checks": {}}
     try:
         with postgres.connection(target) as conn:
             conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(upgrade_schema)))
         created = True
         print("Created isolated schema on the test project. Applying all platform migrations.", flush=True)
         with postgres.connection(target, schema) as conn:
@@ -52,13 +166,17 @@ def rehearsal():
             expected = [(version, hashlib.sha256(statement.encode()).hexdigest()) for version, statement in MIGRATIONS]
             if [(row["version"], row["digest"]) for row in ledger] != expected:
                 raise ValueError("Migration versions or checksums did not match.")
+            verify_backend_only(conn, schema)
+            seed_evidence_owner(conn)
+            evidence_probe(conn, "fresh")
             conn.execute("CREATE TABLE compatibility_probe(value INTEGER PRIMARY KEY)")
             with conn.pipeline():
                 conn.execute("INSERT INTO compatibility_probe VALUES(%s)", (1,))
                 conn.execute("INSERT INTO compatibility_probe VALUES(%s)", (2,))
             if conn.execute("SELECT SUM(value) AS total FROM compatibility_probe").fetchone()["total"] != 3:
                 raise ValueError("Pipelined transactions did not retain their results.")
-        result["checks"].update(verified_tls=True, migrations=True, query_pipelining=True, transactions_commit=True)
+        result["checks"].update(verified_tls=True, migrations=True, query_pipelining=True, transactions_commit=True,
+                                fresh_backend_access=True)
         try:
             with postgres.connection(target, schema) as conn:
                 conn.execute("INSERT INTO compatibility_probe VALUES(3)")
@@ -113,13 +231,17 @@ def rehearsal():
             result["table_count"] = conn.execute("SELECT COUNT(*) AS n FROM pg_class WHERE relnamespace=%s::regnamespace AND relkind='r'", (schema,)).fetchone()["n"] - 1
             conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
         result["checks"].update(restart_idempotency=True, constraints=True, project_separation=True)
+        print("Rehearsing the security upgrade against existing evidence and grants.", flush=True)
+        rehearse_upgrade(target, upgrade_schema)
+        result["checks"]["backend_access_upgrade"] = True
         result["migration_count"] = len(ledger)
         return result
     finally:
         if created:
             with postgres.connection(target) as conn:
-                # The identifier is generated here, never accepted from input.
-                conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+                # The identifiers are generated here, never accepted from input.
+                conn.execute(sql.SQL("DROP SCHEMA {}, {} CASCADE").format(
+                    sql.Identifier(schema), sql.Identifier(upgrade_schema)))
             result["test_schema_removed"] = True
         postgres.close()
 

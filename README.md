@@ -247,9 +247,17 @@ Run the offline compatibility checks and then the test-only rehearsal:
 
 For account, email and automation logic checks with mocked storage/providers, run `.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_*.py -v`. `npm test` runs the versioned frontend checks. These local checks do not send emails or start live incidents.
 
-The rehearsal loads database settings only for its own process. It refuses a shared production/test project, creates a random schema on the test project, applies every migration, verifies TLS, pipelined transactions, commit/rollback, advisory locks, session connections, bounded pooling, constraints and migration idempotency after reconnection. It removes that schema on completion and writes a credential-free manifest. It never connects to production or changes the retained Neon URL. Passing this rehearsal verifies a fresh schema, not recovery of existing Neon records.
+The rehearsal loads database settings only for its own process and refuses a shared production/test project. It creates two isolated test schemas and verifies a fresh installation and an upgrade from migration 7. The checks cover TLS, pipelined transactions, commit/rollback, advisory locks, session connections, bounded pooling, constraints, migration idempotency, restricted database access and evidence indexing. It removes both schemas on completion and writes a credential-free manifest.
 
 The 2026-11-25 test-project rehearsal passed all ten checks with seven migrations, 35 platform tables and a five-connection pool. Its temporary schema was removed. This proves the fresh schema's compatibility, not transfer of old accounts or reports.
+
+### Keep the TraceDesk database backend-only
+
+In the production Supabase dashboard, open the **Data API** integration overview and switch **Enable Data API** off. TraceDesk serves application requests through its own backend, which connects through the PostgreSQL Session pooler. Follow [Supabase's Data API guidance](https://supabase.com/docs/guides/api/securing-your-api#disable-the-data-api).
+
+Migration 8 enables row-level security on the TraceDesk tables, removes public and API-role grants, and pins the search paths for the evidence functions. TraceDesk uses the PostgreSQL owner for its backend queries and checks account ownership in the application. Add the same protections when introducing new TraceDesk tables or database functions.
+
+After the test rehearsal passes, deploy the backend on Render when investigations and imports are idle. Check that `/api/ready` returns 200 and `/api/demo/availability` reports the installed demo cases. Rerun Supabase Security Advisor and confirm the TraceDesk errors and warnings are cleared. The **RLS Enabled No Policy** informational notice is expected for backend-only tables.
 
 For the fresh rollout, import the prepared private `backend/.env.render` into the existing Render service, replacing `DESK_DATABASE_URL` with the production Session pooler URL and setting `DESK_DATABASE_POOL_MAX=5` and `DESK_DATA_DIR=data/supabase`. Keep `DESK_CONNECTION_KEY`, `DESK_EMAIL_KEY`, `RESEND_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY` and existing Sentry credentials unchanged. The old Neon configuration is retained in ignored `backend/.env.neon-backup-20261125`. Do not add the test database URL to Render. Redeploy one backend instance and deploy the frontend from the same main commit.
 

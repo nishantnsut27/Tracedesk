@@ -201,7 +201,9 @@ FROM evidence e WHERE e.id=i.evidence_id;
 
 AUTOMATIC_INCIDENTS = (Path(__file__).parent / "migrations" / "006_automatic_incidents.sql").read_text(encoding="utf-8")
 AUTOMATION_HANDOFFS = (Path(__file__).parent / "migrations" / "007_automation_handoffs.sql").read_text(encoding="utf-8")
-MIGRATIONS = ((1, SCHEMA), (2, ACCOUNT_EMAIL), (3, EVIDENCE_ANALYSIS), (4, SIGNATURES_V2), (5, EVIDENCE_TIMESTAMPS), (6, AUTOMATIC_INCIDENTS), (7, AUTOMATION_HANDOFFS))
+BACKEND_ONLY_ACCESS = (Path(__file__).parent / "migrations" / "008_backend_only_access.sql").read_text(encoding="utf-8")
+MIGRATIONS = ((1, SCHEMA), (2, ACCOUNT_EMAIL), (3, EVIDENCE_ANALYSIS), (4, SIGNATURES_V2), (5, EVIDENCE_TIMESTAMPS),
+              (6, AUTOMATIC_INCIDENTS), (7, AUTOMATION_HANDOFFS), (8, BACKEND_ONLY_ACCESS))
 
 BACKFILL_BATCH_SIZE = 64
 TAG_BACKFILLS = {
