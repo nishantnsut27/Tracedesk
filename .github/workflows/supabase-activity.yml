@@ -1,0 +1,20 @@
+name: Daily Supabase activity
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  readiness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check production readiness
+        run: |
+          response=$(curl --fail --silent --show-error \
+            --connect-timeout 10 --max-time 80 --retry 2 --retry-delay 10 --retry-connrefused \
+            'https://api.tracedesk.nishantraj.me/api/ready')
+          jq -e 'select(.status == "ready" and (.check_count | numbers) >= 1 and (.last_checked_at | strings | length) > 0)' <<< "$response"

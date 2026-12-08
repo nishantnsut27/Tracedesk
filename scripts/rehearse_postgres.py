@@ -47,8 +47,8 @@ def verify_backend_only(conn, schema):
         FROM pg_class c
         WHERE c.relnamespace = %s::regnamespace AND c.relkind = 'r'
     """, (schema,)).fetchall()
-    if len(tables) != 35:
-        raise ValueError("Expected 35 TraceDesk tables in the isolated schema.")
+    if len(tables) != 36:
+        raise ValueError("Expected 36 TraceDesk tables in the isolated schema.")
     for table in tables:
         if (not table["relrowsecurity"] or table["relforcerowsecurity"] or table["rls_applies_to_backend"]
                 or table["has_policy"] or table["api_access"]):
@@ -133,8 +133,9 @@ def rehearse_upgrade(target, schema):
         migrate(conn)
         verify_backend_only(conn, schema)
         upgraded = conn.execute("SELECT * FROM platform_migrations ORDER BY version").fetchall()
-        if upgraded[:len(history)] != history or [row["version"] for row in upgraded[len(history):]] != [8]:
-            raise ValueError("The upgrade did not append migration 8 to the existing history.")
+        new_versions = [version for version, _ in MIGRATIONS if version > 7]
+        if upgraded[:len(history)] != history or [row["version"] for row in upgraded[len(history):]] != new_versions:
+            raise ValueError("The upgrade did not append the pending migrations to the existing history.")
         if evidence_snapshot(conn, "existing") != before:
             raise ValueError("The upgrade changed retained evidence, indexes or arrival order.")
         if evidence_probe(conn, "after-upgrade")["sequence"] != before["sequence"] + 1:

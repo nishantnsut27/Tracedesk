@@ -1,6 +1,7 @@
 """Offline regression checks for PostgreSQL targeting and public diagnostics."""
 import os
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -135,7 +136,8 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_readiness_reports_safe_failure_for_unreachable_or_empty_database(self):
         for error in (OperationalError, UndefinedTable, PoolTimeout, TooManyRequests, ValueError):
-            with patch("backend.api.db.all_rows", side_effect=error("private credential detail")), \
+            with patch("backend.api.db.request_connection"), \
+                 patch("backend.api.db.all_rows", side_effect=error("private credential detail")), \
                  patch("backend.api.auth.current", side_effect=AssertionError("unnecessary session query")):
                 response = await self.client.get("/api/ready", headers={"Cookie": f"{auth.COOKIE}=fixture"})
             self.assertEqual(response.status_code, 503)
@@ -143,13 +145,24 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private", response.text)
             self.assertEqual(response.headers["retry-after"], "5")
 
-    async def test_readiness_requires_current_migrations(self):
+    async def test_readiness_records_checks_only_with_current_migrations(self):
         versions = [{"version": version} for version, _ in MIGRATIONS]
+        checked_at = datetime(2026, 12, 8, 4, 17, tzinfo=timezone.utc)
+        activity = {"check_count": 42, "last_checked_at": checked_at}
         for ledger, code in ((versions, 200), (versions[:-1], 503), ([], 503)):
-            with patch("backend.api.db.all_rows", return_value=ledger):
+            with patch("backend.api.db.request_connection"), \
+                 patch("backend.api.db.all_rows", return_value=ledger), \
+                 patch("backend.api.db.one", return_value=activity) as record:
                 response = await self.client.get("/api/ready")
             self.assertEqual(response.status_code, code)
-            self.assertEqual(response.json()["schema"], "ready" if code == 200 else "pending")
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            if code == 200:
+                record.assert_called_once()
+                self.assertEqual(response.json(), {"status": "ready", "database": "available", "schema": "ready",
+                                                   "check_count": 42, "last_checked_at": checked_at.isoformat()})
+            else:
+                record.assert_not_called()
+                self.assertEqual(response.json(), {"status": "not_ready", "database": "available", "schema": "pending"})
 
     async def test_demo_count_remains_available_on_its_own_endpoint(self):
         count = {"demo_available": True, "demo_case_count": 6}

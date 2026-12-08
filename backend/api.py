@@ -169,15 +169,32 @@ async def health(request):
         "email_webhook_url": email_service.webhook_url()})
 
 
+def record_readiness_check():
+    with db.request_connection():
+        versions = db.all_rows("SELECT version FROM platform_migrations ORDER BY version")
+        if [row["version"] for row in versions] != [version for version, _ in MIGRATIONS]:
+            return None
+        return db.one("""
+            INSERT INTO readiness_activity (id, check_count, last_checked_at)
+            VALUES (1, 1, clock_timestamp())
+            ON CONFLICT (id) DO UPDATE SET
+                check_count = readiness_activity.check_count + 1,
+                last_checked_at = clock_timestamp()
+            RETURNING check_count, last_checked_at
+        """)
+
+
 async def readiness(request):
     try:
-        versions = await asyncio.to_thread(db.all_rows, "SELECT version FROM platform_migrations ORDER BY version")
-        ready = [row["version"] for row in versions] == [version for version, _ in MIGRATIONS]
+        activity = await asyncio.to_thread(record_readiness_check)
     except (db.Error, PoolTimeout, TooManyRequests, ValueError):
         return JSONResponse({"status": "not_ready", "database": "unavailable"}, status_code=503,
                             headers={"Retry-After": "5", "Cache-Control": "no-store"})
-    return JSONResponse({"status": "ready" if ready else "not_ready", "database": "available",
-                         "schema": "ready" if ready else "pending"}, status_code=200 if ready else 503)
+    if activity is None:
+        return JSONResponse({"status": "not_ready", "database": "available", "schema": "pending"}, status_code=503)
+    return JSONResponse({"status": "ready", "database": "available", "schema": "ready",
+                         "check_count": activity["check_count"],
+                         "last_checked_at": activity["last_checked_at"].isoformat()})
 
 
 async def demo_availability(request):
